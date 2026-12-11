@@ -76,3 +76,18 @@ Third-party components retain their respective licenses.
 This project is independent and is not affiliated with or endorsed by the original game developer or publisher.
 
 Game files are not provided.
+
+## Source availability and build requirements
+
+This repository contains the NextGen source code and launcher.
+
+The shader replacement sources and third-party runtime binaries
+are not included pending redistribution rights verification.
+
+A complete engine build requires these additional components.
+The standalone launcher can be built separately.
+
+DLSS INT8 and MFG Unlocker remain supported features of the
+local complete edition, but their binaries are not included
+in this repository.
+
