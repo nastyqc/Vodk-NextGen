@@ -1,0 +1,6 @@
+NEXGEN V2.33 — Benchmark, phase enregistrement
+Menu 12 depuis NEXGEN-V2.cmd. Installez WorldSmith officiel separement, en mode solo, dans mods a cote de vodka.exe (voir README upstream). F8 > Teleport > Saved positions: enregistrez les slots 1 a 10. Fermez le jeu normalement puis importez %LOCALAPPDATA%/worldsmith/settings.txt depuis option 2. Transmettez nextgen-benchmark/Benchmark-Positions.json.
+Attention: la verification de distribution V2 refuse les DLL hors manifeste; l installation du trainer doit etre integree a la distribution et verifiee avant lancement via V2. Ne pas contourner cette verification.
+Option 1 configure les durees, repetitions, meteo, heure, trafic, Tracy et cinematique. Option 4 exporte un plan, ne lance PAS le jeu. Le trainer natif, la camera, la restauration environnementale et les mesures par scene ne sont pas encore integres. Les slots existants ne stockent que position, orientation et indicateur vehicule.
+Source format: worldsmith by worldsmithh, GPL-3.0-or-later, https://git.gtahub.st/WorldSmith/WorldSmithTrainerVI . Aucun binaire ou code Rust du trainer distribue.
+Tests locaux: tri/import de deux slots, duree plan, trois entrees invalides, duree invalide, syntaxe Python. Windows non teste.
