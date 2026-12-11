@@ -989,6 +989,31 @@ fn send(job: Job) -> bool {
     writers[index].send(job).is_ok()
 }
 
+/// Combine small writes, but avoid a second full-size copy of large blobs.
+/// Both paths use the same header and complete-write semantics.
+const DIRECT_BLOB_WRITE: usize = 256 << 10;
+
+fn write_payload(out: &mut impl std::io::Write, blob: &[u8]) -> std::io::Result<()> {
+    let head = header(blob);
+    if blob.len() >= DIRECT_BLOB_WRITE {
+        out.write_all(&head)?;
+        return out.write_all(blob);
+    }
+    thread_local! {
+        static WRITE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    WRITE_BUF.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        buf.clear();
+        buf.reserve(HEADER + blob.len());
+        buf.extend_from_slice(&head);
+        buf.extend_from_slice(blob);
+        let result = out.write_all(&buf);
+        buf.clear();
+        result
+    })
+}
+
 /// Writes to a unique temporary path beside the entry, then renames it when whole.
 fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
@@ -1017,22 +1042,7 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
             }
             result => result?,
         };
-        use std::io::Write;
-        thread_local! {
-            static WRITE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-        }
-        WRITE_BUF.with(|buf| {
-            let mut buf = buf.borrow_mut();
-            buf.reserve(HEADER + blob.len());
-            buf.extend_from_slice(&header(blob));
-            buf.extend_from_slice(blob);
-            let result = file.write_all(&buf);
-            buf.clear();
-            if buf.capacity() > (4 << 20) {
-                buf.shrink_to(1 << 20);
-            }
-            result
-        })?;
+        write_payload(&mut file, blob)?;
         drop(file);
         std::fs::rename(&tmp, &path)
     })();
@@ -1059,6 +1069,7 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
 /// entries were written since the last time, the writer appends to the
 /// list and says the counts.
 pub(crate) fn save_soon() {
+    nextgen_periodic_stats();
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -1075,6 +1086,29 @@ pub(crate) fn save_soon() {
     // ([`run_writer`]); the job wakes one if all are idle.
     CREATED_WANTED.store(true, Release);
     send(Job::Created);
+}
+
+// Compact cumulative counters independent of whether new blobs were written.
+// Uses the existing once-per-second sweep, no extra worker or cache I/O.
+fn nextgen_periodic_stats() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now.saturating_sub(last) < 20_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    tracing::info!(
+        loaded_with_blob = COUNTS.with_blob.iter().map(Timed::n).sum::<u64>(),
+        made_without = COUNTS.without.iter().map(Timed::n).sum::<u64>(),
+        no_entry = COUNTS.absent.load(Relaxed),
+        damaged = COUNTS.damaged.load(Relaxed),
+        written = COUNTS.written.load(Relaxed),
+        write_failed = COUNTS.write_failed.load(Relaxed),
+        queue_now = COUNTS.queue.load(Relaxed),
+        not_kept_no_room = COUNTS.no_room.load(Relaxed),
+        not_made_blob_on_disk = PASSED_OVER.load(Relaxed),
+        "NextGen R43 pipeline cache counters"
+    );
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
@@ -1111,7 +1145,7 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    tracing::debug!(
+    tracing::info!(
         at,
         loaded_with_blob = loaded,
         made_without = made,
@@ -1150,6 +1184,46 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nextgen_blob_write_preserves_format_and_handles_short_writes() -> std::io::Result<()> {
+        struct ShortWriter(Vec<u8>);
+        impl std::io::Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let n = bytes.len().min(127);
+                self.0.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        for len in [1, DIRECT_BLOB_WRITE - 1, DIRECT_BLOB_WRITE, DIRECT_BLOB_WRITE + 1, 2 << 20] {
+            let blob: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut output = ShortWriter(Vec::new());
+            write_payload(&mut output, &blob)?;
+            assert_eq!(validated_payload(&output.0), Some(blob.as_slice()));
+            assert_eq!(output.0.len(), HEADER + len);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nextgen_blob_write_propagates_io_failure_and_clears_scratch() -> std::io::Result<()> {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("test failure"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        for len in [8, DIRECT_BLOB_WRITE] {
+            let blob = vec![3; len];
+            assert!(write_payload(&mut Broken, &blob).is_err());
+            let mut out = Vec::new();
+            write_payload(&mut out, &blob)?;
+            assert_eq!(validated_payload(&out), Some(blob.as_slice()));
+        }
+        Ok(())
+    }
 
     #[test]
     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {

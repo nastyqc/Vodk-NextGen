@@ -51,9 +51,27 @@ fn sleep_then_spin(wait: Duration) {
     let Some(deadline) = Instant::now().checked_add(wait) else {
         return;
     };
-    let (coarse, _) = sleep_spin_split(wait);
+    let adaptive = nextgen_core::pacing::enabled();
+    let coarse = if adaptive {
+        wait.saturating_sub(nextgen_core::pacing::margin())
+    } else {
+        sleep_spin_split(wait).0
+    };
     if !coarse.is_zero() {
-        std::thread::sleep(coarse);
+        if adaptive {
+            let started = Instant::now();
+            std::thread::sleep(coarse);
+            let overshoot = started.elapsed().saturating_sub(coarse);
+            nextgen_core::pacing::observe(overshoot);
+            static REPORT: AtomicU64 = AtomicU64::new(0);
+            let count = REPORT.fetch_add(1, Ordering::Relaxed) + 1;
+            if count % 1024 == 0 {
+                tracing::info!(samples = count, margin_us = nextgen_core::pacing::margin().as_micros() as u64,
+                    overshoot_us = overshoot.as_micros() as u64, "NextGen adaptive pacing sample");
+            }
+        } else {
+            std::thread::sleep(coarse);
+        }
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();

@@ -1,65 +1,128 @@
-﻿# Vodk NextGen
+# Vodk NextGen
 
-**Version 2.39.0 | Windows x64 | NVIDIA RTX | Experimental**
+**Version 3.0.0 RC1 | Windows x64 | Experimental**
 
-Vodk NextGen is an independent fork of VODKA 0.5.2 by skuza and contributors, based on the LARP Xbox Series compatibility layer.
+## Intelligent Engine Update
 
-Developed by **Nasty**, NextGen focuses on memory management, usability and a dedicated portable launcher.
+Vodk NextGen is an independent fork of VODKA 0.5.2
+by skuza and contributors, based on the LARP Xbox
+Series compatibility layer.
 
-## Features
+Developed and maintained by **Nasty**.
 
-- Dedicated NextGen launcher and visual identity.
-- Portable Engine directory detection.
-- Independent configuration and settings.
+NextGen focuses on adaptive memory management,
+intelligent pipeline scheduling, storage optimization,
+performance diagnostics and portable usability.
+
+## What's new in 3.0
+
+### NextGen Core
+
+- Dedicated NextGen Core module.
+- Adaptive memory management policies.
+- Streaming and adaptive frame pacing foundations.
+- Expanded performance diagnostics.
+
+### Intelligent Pipeline Engine
+
+- Persistent pipeline learning across sessions.
+- Historical pipeline ranking.
+- Predictive pipeline ordering.
+- CPU and RAM-aware worker scheduling.
+- Improved pipeline cache diagnostics.
+
+### Memory and Storage
+
+- Adaptive VRAM cache management.
+- Adaptive heap allocation policies.
+- Residency management.
+- Storage destination indexing.
+- Adaptive Zstandard storage caching.
+- Experimental native DirectStorage and GDeflate.
+
+### Launcher and Tools
+
+- Dedicated NextGen portable launcher.
+- Integrated WorldSmith benchmark automation.
+- Ten-scene benchmark support.
+- CPU, GPU, RAM and VRAM telemetry.
+- HTML, CSV and JSON benchmark reports.
 - Per-session logs and configuration snapshots.
-- Protection against upstream updates overwriting NextGen.
-- Experimental adaptive VRAM cache management.
-- Original runtime manager and graphics controls.
+- Additional development and diagnostic tools.
 
-## NextGen 2.39 Memory Optimization
+## Release Candidate Status
 
-- Adaptive inactive mip cache limit.
-- Reduced cache limit to 64 MiB near the VRAM budget target.
-- Normal cache limit restored at 512 MiB of headroom.
-- Explicit user overrides remain supported.
-- No texture resolution changes.
+This is an experimental release candidate.
 
-Performance improvements are not guaranteed and may vary depending on hardware and workload.
+Overall FPS improvements have not yet been established.
+Performance may vary depending on hardware, drivers,
+game settings and pipeline cache state.
+
+Native GPU caching, GDeflate and adaptive frame pacing
+are disabled in the recommended runtime profile.
+
+DLSS INT8 shutdown stability and benchmark automation
+require further validation.
 
 ## System Requirements
 
-- Windows 10 or 11 (64-bit).
-- NVIDIA GeForce RTX graphics card.
+- Windows 10 or 11, 64-bit.
+- DirectX 12 compatible graphics hardware and drivers.
+- NVIDIA RTX for supported DLSS features.
 - AVX2-compatible processor.
-- DirectX 12 compatible drivers.
 - Microsoft Edge WebView2.
 - A legally obtained compatible game copy.
 
 ## Installation
 
-1. Download the portable release when available.
-2. Extract the archive into a writable folder.
-3. Launch Vodk NextGen.exe.
-4. Select your game directory.
-5. Configure the required runtimes and graphics settings.
+1. Download an available official NextGen release.
+2. Extract it into a writable folder.
+3. Start Vodk NextGen.exe.
+4. Select your legally obtained game directory.
+5. Configure required runtimes and graphics settings.
 6. Launch the game.
 
-## Project Status
+The public package does not include personal saves,
+learned pipeline history or personal game caches.
 
-NextGen is experimental and is not an official PC port.
+Benchmark automation requires compatible WorldSmith
+installation and configured benchmark locations.
 
-Some inherited features and runtime integrations may require further testing. INT8 Frame Generation integration and automated benchmarks are not yet validated in this launcher.
+## Source availability and build requirements
+
+The repository contains NextGen engine and launcher sources.
+
+External shader replacement sources and third-party
+runtime binaries remain subject to redistribution review.
+
+A complete engine build may require additional components.
+
+The standalone launcher can be built separately.
+
+The experimental native DirectStorage probe requires
+the DirectStorage 1.4 native SDK and the
+NEXTGEN_DSTORAGE_SDK environment variable.
+
+Native cache support is optional at compile time.
+
+DLSS INT8 and MFG Unlocker external binaries are not
+included in this repository.
+
+## Release Notes
+
+See [V3.0 RC1 Release Notes](docs/RELEASE-V3.0.0-RC1.md)
+and [CHANGELOG](CHANGELOG.md).
 
 ## Credits
 
-- **Nasty** - Vodk NextGen development.
+- **Nasty** - Vodk NextGen development and maintenance.
 - **skuza** - Original VODKA project.
 - **LARP contributors** - Compatibility layer and upstream development.
 - **worldsmithh** - WorldSmith.
 - **Cavs** - WorldSmith artwork.
 
-Additional credits and upstream documentation are available in
-[docs/VODKA-UPSTREAM.md](docs/VODKA-UPSTREAM.md).
+See [AUTHORS.md](AUTHORS.md) and
+[upstream documentation](docs/VODKA-UPSTREAM.md).
 
 Original project:
 https://github.com/skuza-oss/vodka
@@ -68,26 +131,13 @@ https://github.com/skuza-oss/vodka
 
 GNU General Public License v3 or later.
 
-See [LICENSE](LICENSE) for details.
+See [LICENSE](LICENSE).
+
 Third-party components retain their respective licenses.
 
 ## Disclaimer
 
-This project is independent and is not affiliated with or endorsed by the original game developer or publisher.
+This project is independent and is not affiliated with
+or endorsed by the original game developer or publisher.
 
 Game files are not provided.
-
-## Source availability and build requirements
-
-This repository contains the NextGen source code and launcher.
-
-The shader replacement sources and third-party runtime binaries
-are not included pending redistribution rights verification.
-
-A complete engine build requires these additional components.
-The standalone launcher can be built separately.
-
-DLSS INT8 and MFG Unlocker remain supported features of the
-local complete edition, but their binaries are not included
-in this repository.
-

@@ -1,3 +1,4 @@
+import nextgenPackage from "../package.json";
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -590,7 +591,7 @@ function resetLiveMetrics(kind: ProcessKind): void {
 
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
-  if (process?.active && process.kind === 'play') {
+  if (process?.active && (process.kind === 'play' || process.kind === 'benchmark')) {
     const fpsMatch = text.match(/\b(\d+(?:\.\d+)?)\s*fps(?:,\s*(\d+(?:\.\d+)?)\s*ms\/frame)?/i)
     if (fpsMatch) {
       const fps = Number.parseFloat(fpsMatch[1])
@@ -652,6 +653,7 @@ function ingestLogMetrics(line: LogLine): void {
 function getPageTitleHtml(): string {
   if (tab === 'Setup') return 'PC <b>Setup</b>'
   if (tab !== 'Play') return esc(tab)
+  if (process?.active && process.kind === 'benchmark') return 'Running <b>Benchmark</b>'
   if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
   if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
   if (!ready) return 'Set up <b>Vodk NextGen</b>'
@@ -686,10 +688,10 @@ function updateTopbarLiveChip(): void {
     chip.hidden = false
     const label = el('topbar-live-label')
     if (label) {
-      if (process.kind === 'play') {
+      if ((process.kind === 'play' || process.kind === 'benchmark')) {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
-        label.textContent = `Running ${elapsed}${fpsPart}`
+        label.textContent = `${process.kind === 'benchmark' ? 'Benchmark' : 'Running'} ${elapsed}${fpsPart}`
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
@@ -757,9 +759,9 @@ function updateChrome(): void {
       statusText.textContent = 'Stopping…'
     } else if (process?.active) {
       statusDot.classList.add('live')
-      if (process.kind === 'play') {
+      if ((process.kind === 'play' || process.kind === 'benchmark')) {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
-        statusText.textContent = `Running · ${elapsed}`
+        statusText.textContent = `${process.kind === 'benchmark' ? 'Benchmark' : 'Running'} · ${elapsed}`
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
@@ -802,8 +804,8 @@ function updateChrome(): void {
     const isRunning = !!process?.active
     const label = isRunning
       ? stopping
-        ? process?.kind === 'play' ? 'Stopping…' : 'Canceling…'
-        : process?.kind === 'play' ? 'Stop' : 'Cancel'
+        ? (process?.kind === 'play' || process?.kind === 'benchmark') ? 'Stopping…' : 'Canceling…'
+        : (process?.kind === 'play' || process?.kind === 'benchmark') ? 'Stop' : 'Cancel'
       : starting
         ? 'Starting…'
         : 'Play'
@@ -819,7 +821,7 @@ function updateChrome(): void {
   drawUpdateUi()
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
+    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe || (btn.dataset.process === 'benchmark' && !ready)
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
@@ -954,7 +956,7 @@ function updateHeroButtons(): void {
 function updateHeroLiveReadout(): void {
   const box = el('hero-telemetry')
   if (!box) return
-  const show = !!process?.active && process.kind === 'play'
+  const show = !!process?.active && (process.kind === 'play' || process.kind === 'benchmark')
   box.hidden = !show
   if (!show) return
 
@@ -2967,7 +2969,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
 
 async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
-  if (kind === 'play' && !ready) return
+  if ((kind === 'play' || kind === 'benchmark') && !ready) return
   starting = true
   resetLiveMetrics(kind)
   updateChrome()
@@ -4186,8 +4188,8 @@ function wireEvents(): void {
     updateHeroLiveReadout()
     updateShaderDrawer()
     const statusText = el('rail-status-text')
-    if (statusText && process.kind === 'play') {
-      statusText.textContent = `Running · ${formatDuration(Date.now() - telemetry.startedAt)}`
+    if (statusText && (process.kind === 'play' || process.kind === 'benchmark')) {
+      statusText.textContent = `${process.kind === 'benchmark' ? 'Benchmark' : 'Running'} · ${formatDuration(Date.now() - telemetry.startedAt)}`
     }
   }, 1000)
 }
@@ -4324,8 +4326,8 @@ WorldSmith artwork by Cavs</span>
               </button>
             </div>
             <button type="button" class="rail-update-btn" id="nextgen-version" disabled title="Upstream updates disabled to protect the custom engine">
-              <span class="rail-update-ver">v2.39.0</span>
-              <span class="rail-update-label">Custom build</span>
+              <span class="rail-update-ver">v${nextgenPackage.version}</span>
+              <span class="rail-update-label">Release Candidate</span>
             </button>
           </div>
         </aside>
@@ -4356,6 +4358,9 @@ WorldSmith artwork by Cavs</span>
         </button>
         <button type="button" class="btn text" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
           ${icons.shaders}<span>Prepare Shaders</span>
+        </button>
+        <button type="button" class="btn text" data-process="benchmark" aria-label="Benchmark" title="Run the original WorldSmith 10-scene benchmark. Load your save, keep the game focused. F12 cancels.">
+          ${icons.benchmark}<span>Benchmark</span>
         </button>
         <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
           ${icons.play}<span>Play</span>
@@ -4397,7 +4402,7 @@ async function main(): Promise<void> {
         } else {
           setNotice(process.message, process.failed)
         }
-        if (process.kind === 'play') void refreshSettings()
+        if ((process.kind === 'play' || process.kind === 'benchmark')) void refreshSettings()
       }
       updateChrome()
     }),

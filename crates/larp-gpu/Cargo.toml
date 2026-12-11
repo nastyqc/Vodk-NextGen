@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+nextgen-core = { path = "../nextgen-core" }
 blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
@@ -36,6 +37,10 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [features]
+# Development-only native DirectStorage capability probe.
+nextgen-native-probe = []
+# Opt-in R33 raw GPU mip cache; uses the same isolated DirectStorage bridge.
+nextgen-native-cache = ["nextgen-native-probe"]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.

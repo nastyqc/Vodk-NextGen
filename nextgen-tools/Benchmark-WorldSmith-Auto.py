@@ -1,8 +1,8 @@
-"""Vodk-NextGen keyboard benchmark; maintained by Nasty. worldsmith by worldsmithh and contributors."""
+"""NEXGEN V2 keyboard benchmark; worldsmith by worldsmithh and contributors."""
 import sys, argparse, ctypes as C, ctypes.wintypes as W, pathlib, os, time, json, csv, datetime, shutil, importlib.util, re, math, html
 from BenchmarkTelemetry import Telemetry, append, stamp, atomic, report_html
-ROOT=pathlib.Path(__file__).resolve().parent.parent
 TOOLS=pathlib.Path(__file__).resolve().parent
+ROOT=TOOLS.parent
 
 def load(name, path):
     spec=importlib.util.spec_from_file_location(name,path); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
@@ -25,7 +25,7 @@ def main():
         try:
             b=C.create_unicode_buffer(32768); n=W.DWORD(len(b)); return b.value if k.QueryFullProcessImageNameW(h,0,b,C.byref(n)) else ''
         finally:k.CloseHandle(h)
-    settings=pathlib.Path(os.environ['LOCALAPPDATA'])/'worldsmith'/'settings.txt'
+    settings=pathlib.Path(os.environ.get('WORLDSMITH_DATA_DIR',str(ROOT/'Settings'/'WorldSmith')))/'settings.txt'
     raw=settings.read_text(encoding='utf-8-sig'); slots={}
     for line in raw.splitlines():
         m=re.fullmatch(r'slot([1-9]|10)=(.*)',line.strip())
@@ -34,7 +34,7 @@ def main():
             if len(nums)!=5 or not all(map(math.isfinite,nums)):raise ValueError('Invalid slot')
             slots[int(m[1])]=nums
     if len(slots)!=10:raise SystemExit('10 slots required; no keys sent')
-    logs=list((ROOT/'Logs').glob('*/play.log')) + list((ROOT/'nextgen-captures').glob('*/play.log'))
+    logs=list((ROOT/'Logs').glob('*/play.log'))
     log=a.log or (max(logs,key=lambda p:p.stat().st_mtime) if logs else None)
     if not log or not log.is_file():raise SystemExit('No play.log; use --log PATH')
     def stop(): return bool(u.GetAsyncKeyState(0x7B)&0x8000)
@@ -48,7 +48,7 @@ def main():
             m=re.match(r'\[(\d+\.\d+)\] (.*)',line)
             if m and float(m[1])>=since: lines.append(m[2])
         return lines
-    expected=next((p.resolve() for p in (ROOT/'Engine'/'vodka.exe', ROOT/'nextgen-dist'/'Release'/'vodka.exe') if p.is_file()), ROOT/'Engine'/'vodka.exe')
+    expected=(ROOT/'Engine'/'vodka.exe').resolve()
     if a.auto:
         if not a.pid or not a.ws_start: raise SystemExit('Automatic mode requires launcher PID and session timestamp')
         pid=a.pid
@@ -70,7 +70,7 @@ def main():
         pid=foreground()
         if pathlib.Path(image(pid)).resolve()!=expected: raise SystemExit('Wrong game window')
     if time.time()-log.stat().st_mtime>20: raise SystemExit('Log is not recent')
-    out=ROOT/'Logs'/('WS-Benchmark-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S')); out.mkdir(parents=True)
+    out=ROOT/'Logs'/('WS-Benchmark-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S')); out.mkdir()
     shutil.copy2(settings,out/'worldsmith-settings-backup.txt')
     if (log.parent/'settings.json').is_file():shutil.copy2(log.parent/'settings.json',out/'graphics-settings.json')
     report={'status':'incomplete','mode':'keyboard','log':str(log),'slots':slots,'note':'Periodic rendered FPS; no per-frame lows or presented FG FPS. Automatic mode checks trainer acknowledgement, not coordinates or vehicle state.','scenes':[]}
@@ -125,7 +125,7 @@ def main():
                 deadline=time.monotonic()+12
                 while time.monotonic()<deadline:
                     check()
-                    if any(re.search(r"menu: (?:at slot|Ã  l'emplacement) "+str(i)+r"(?:\D|$)",line,re.I) for line in ws_lines(before)): break
+                    if any(re.search(r"menu: (?:at slot|à l'emplacement) "+str(i)+r"(?:\D|$)",line,re.I) for line in ws_lines(before)): break
                     wait(.25)
                 else: raise RuntimeError(f'Slot {i}: no teleport confirmation; benchmark stopped')
                 current={line.strip() for line in settings.read_text(encoding='utf-8-sig').splitlines() if re.match(r'^slot(?:[1-9]|10)=',line.strip())}

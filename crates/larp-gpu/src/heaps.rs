@@ -58,11 +58,12 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
-const HEAP: u64 = 128 << 20;
+const HEAP: u64 = crate::nextgen_memory::LEGACY_HEAP;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
+#[cfg(test)]
 const SPARE_IDLE_MS: u64 = 5_000;
 
 /// Where a buffer's memory is and how it is reached.
@@ -88,6 +89,7 @@ impl Kind {
 }
 
 struct Heap {
+    capacity: u64,
     heap: ID3D12Heap,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
@@ -99,7 +101,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.capacity
     }
 }
 
@@ -171,8 +173,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let capacity = if kind == Kind::Card {
+        crate::nextgen_memory::card_heap_size(len)
+    } else {
+        HEAP
+    };
+
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: capacity,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -199,14 +207,37 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    match kind {
+        Kind::Card => {
+            if !crate::cardmem::tight_budget() {
+                crate::residency::set_heap(
+                    device,
+                    &heap,
+                    crate::residency::Priority::Elevated,
+                );
+            }
+        }
+        Kind::Upload | Kind::ReadBack | Kind::Shared => {
+            crate::residency::set_heap(
+                device,
+                &heap,
+                crate::residency::Priority::Low,
+            );
+        }
+    }
+
+    crate::made::at("heap of placed buffers", capacity);
+    crate::hostmem::heap_of_pieces(kind.place(), capacity);
+
+    if kind == Kind::Card {
+        crate::nextgen_memory::heap_created(capacity);
+    }
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if capacity > len {
+        free.insert(len, capacity - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
+    let made = Heap { capacity, heap: heap.clone(), free, free_bytes: capacity - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -267,12 +298,17 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
 
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
-        crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), h.capacity);
+
+        if kind == Kind::Card {
+            crate::nextgen_memory::heap_released(h.capacity);
+        }
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
 }
 
+#[cfg(test)]
 fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
 }
@@ -281,16 +317,20 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
-    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+    let Some(delay) = crate::nextgen_memory::card_reclaim_delay() else {
         return;
-    }
+    };
     let now = crate::host::now_ms();
     let released = {
         let mut pools = pools();
         pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+            .find(|h| h.as_ref().is_some_and(|h| h.empty() && crate::nextgen_memory::idle_long_enough(h.empty_since, now, delay)))
             .and_then(Option::take)
     };
+    if let Some(h) = released.as_ref() {
+        crate::nextgen_memory::heap_reclaimed(h.capacity);
+    }
+
     release(Kind::Card, released);
 }
 

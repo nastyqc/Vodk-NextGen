@@ -2403,6 +2403,9 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
+                if let Some(priority) = crate::residency::for_texture_flags(plain.Flags.0 as u32) {
+                    crate::residency::set_resource(&host.device, &t, priority);
+                }
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
             }
             name(&t, !casts.is_empty());

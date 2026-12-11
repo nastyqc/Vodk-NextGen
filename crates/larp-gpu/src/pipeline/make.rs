@@ -137,7 +137,11 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        // R44: only a bounded set of historically requested graphics PSOs
+        // may bypass the blob-only warmup. Never mark a speculative PSO asked.
+        let retained = warming && nextgen_r44_reserve(&self.key);
+        let r45_began = Instant::now();
+        let (mut made, passed) = super::blobs::unless_on_disk(warming && !retained, host);
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -158,12 +162,18 @@ impl Pending {
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if !asked {
+            if !asked && !retained {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             }
-            asked
+            asked || retained
         };
+        if made.is_some() && !self.computes() && self.asked.load(Ordering::Relaxed) != u64::MAX {
+            nextgen_r45_cost(&self.key, r45_began.elapsed());
+        }
+        if retained && made.is_none() {
+            R44_RESERVED.fetch_sub(1, Ordering::Relaxed);
+        }
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
@@ -371,24 +381,12 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
-            let frame = crate::frame::current();
-            if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                && let Some(base) = &p.base
-            {
-                // The next start makes the variant with its pipeline ([`listed`]).
-                super::created::note_quad(&base.key);
-            }
+            nextgen_r44_first_ask(p, crate::frame::current());
         }
         return made.as_ref();
     }
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
-    {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
-    }
+    nextgen_r44_first_ask(p, frame);
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
@@ -596,6 +594,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             made_here = made_here_flag,
             frame,
             being_made = waiting(),
+            pipeline_key = %p.key(),
             "pipeline: stall on draw/dispatch"
         );
     }
@@ -974,19 +973,227 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// says what it draws to. In one run 382 of the 451 pipelines with a
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
+fn nextgen_exact_quad_variants() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NEXTGEN_EXACT_QUAD_VARIANTS").is_some_and(|v| v == "1"))
+}
+
+// Exact mode warms only variants that previous draws actually requested.
+// Unseen variants still follow the original on-demand path.
+fn nextgen_warm_variant(exact: bool, seen: bool, target_match: bool) -> bool {
+    if exact { seen } else { target_match }
+}
+
+// Advisory history, separate from the driver's existing cache format.
+// Only first-use keys are recorded, not every draw. The limit is an object
+// count, not a measurement of driver memory. No live eviction is attempted.
+const R44_HISTORY_CAP: usize = 4096;
+const R44_KEEP_CAP: u64 = 32;
+static R44_RESERVED: AtomicU64 = AtomicU64::new(0);
+static R44_HISTORY: OnceLock<HashSet<String>> = OnceLock::new();
+static R44_CURRENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn nextgen_r44_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NEXTGEN_SMART_PIPELINES").is_some_and(|v| v == "1"))
+}
+
+fn nextgen_r44_keys(text: &str) -> HashSet<String> {
+    text.lines().take(R44_HISTORY_CAP).filter(|k| {
+        k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit())
+    }).map(str::to_owned).collect()
+}
+
+fn nextgen_r44_history() -> &'static HashSet<String> {
+    R44_HISTORY.get_or_init(|| {
+        let keys = super::blobs::dir().and_then(|d| {
+            let path = d.join("nextgen-r44-history.txt");
+            if std::fs::metadata(&path).ok()?.len() > (R44_HISTORY_CAP * 34) as u64 { return None; }
+            std::fs::read_to_string(path).ok()
+        }).map(|s| nextgen_r44_keys(&s)).unwrap_or_default();
+        tracing::info!(entries = keys.len(), "NextGen R44 pipeline history loaded");
+        keys
+    })
+}
+
+fn nextgen_r44_first_ask(p: &Pending, frame: u64) {
+    if p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        if let Some(base) = &p.base { super::created::note_quad(&base.key); }
+        if nextgen_r44_enabled() && !p.computes() {
+            let mut current = R44_CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+            if current.len() < R44_HISTORY_CAP { current.push(p.key.clone()); }
+            drop(current);
+            nextgen_r45_ask(&p.key);
+        }
+    }
+}
+
+fn nextgen_r44_memory_ok(headroom: Option<(u64, u64)>) -> bool {
+    matches!(headroom, Some((physical, commit)) if physical >= (4 << 30) && commit >= (6 << 30))
+}
+
+fn nextgen_r44_reserve(key: &str) -> bool {
+    if !nextgen_r44_enabled() || R44_RESERVED.load(Ordering::Relaxed) >= R44_KEEP_CAP
+        || !nextgen_r45_retain(key) || !nextgen_r44_memory_ok(memory_headroom())
+    { return false; }
+    R44_RESERVED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n < R44_KEEP_CAP).then_some(n + 1)
+    }).is_ok()
+}
+
+fn nextgen_r44_save(last: &mut usize) {
+    if !nextgen_r44_enabled() { return; }
+    // Initialize the prior-session history before overwriting it.
+    let _ = nextgen_r44_history();
+    let (count, text) = {
+        let keys = R44_CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        if keys.is_empty() || keys.len() == *last { return; }
+        (keys.len(), keys.join("\n") + "\n")
+    };
+    if let Some(dir) = super::blobs::dir() {
+        // Advisory only: interrupted writes cannot invalidate a driver blob.
+        match std::fs::write(dir.join("nextgen-r44-history.txt"), text) {
+            Ok(()) => {
+                *last = count;
+                tracing::info!(entries = count, reserved = R44_RESERVED.load(Ordering::Relaxed), "NextGen R44 pipeline history saved");
+            }
+            Err(e) => tracing::warn!(error = %e, "NextGen R44 pipeline history write failed"),
+        }
+    }
+}
+
+// R45: advisory session frequency and measured host creation cost.
+// A distinct file keeps R44 history backward compatible. No per-draw work.
+#[derive(Clone, Copy, Default)]
+struct R45Stat { sessions: u32, cost_ms: u32 }
+static R45_PRIOR: OnceLock<HashMap<String, R45Stat>> = OnceLock::new();
+static R45_TOP: OnceLock<HashSet<String>> = OnceLock::new();
+static R45_CURRENT: Mutex<Option<HashMap<String, R45Stat>>> = Mutex::new(None);
+static R48_REVISION: AtomicU64 = AtomicU64::new(0);
+
+fn nextgen_r45_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| nextgen_r44_enabled() && std::env::var_os("NEXTGEN_RANKED_PIPELINES").is_some_and(|v| v == "1"))
+}
+
+fn nextgen_r45_parse(text: &str) -> HashMap<String, R45Stat> {
+    let mut out = HashMap::new();
+    for line in text.lines().take(R44_HISTORY_CAP) {
+        let mut parts = line.split_whitespace();
+        let (Some(k), Some(n), Some(c), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { continue; };
+        if k.len() != 32 || !k.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+        let (Ok(sessions), Ok(cost_ms)) = (n.parse::<u32>(), c.parse::<u32>()) else { continue; };
+        if !(1..=255).contains(&sessions) || cost_ms > 30_000 { continue; }
+        out.entry(k.to_owned()).or_insert(R45Stat { sessions, cost_ms });
+    }
+    out
+}
+
+fn nextgen_r45_prior() -> &'static HashMap<String, R45Stat> {
+    R45_PRIOR.get_or_init(|| super::blobs::dir().and_then(|d| {
+        let p = d.join("nextgen-r45-history.txt");
+        if std::fs::metadata(&p).ok()?.len() > (R44_HISTORY_CAP * 80) as u64 { return None; }
+        std::fs::read_to_string(p).ok()
+    }).map(|s| nextgen_r45_parse(&s)).unwrap_or_default())
+}
+
+fn nextgen_r45_rank(stats: &HashMap<String, R45Stat>) -> Vec<(&String, &R45Stat)> {
+    let mut rows: Vec<_> = stats.iter().collect();
+    let score = |s: &R45Stat| u64::from(s.cost_ms.min(3000)) + 50 * u64::from(s.sessions.min(20));
+    rows.sort_unstable_by(|(ka, a), (kb, b)| score(b).cmp(&score(a)).then_with(|| ka.cmp(kb)));
+    rows
+}
+
+fn nextgen_r45_top() -> &'static HashSet<String> {
+    R45_TOP.get_or_init(|| {
+        let top: HashSet<String> = nextgen_r45_rank(nextgen_r45_prior()).into_iter()
+            .take(R44_KEEP_CAP as usize).map(|(k, _)| k.clone()).collect();
+        tracing::info!(entries = nextgen_r45_prior().len(), ranked = top.len(), "NextGen R45 ranked pipeline history loaded");
+        top
+    })
+}
+
+fn nextgen_r45_retain(key: &str) -> bool {
+    if nextgen_r45_enabled() && !nextgen_r45_top().is_empty() { nextgen_r45_top().contains(key) }
+    else { nextgen_r44_history().contains(key) }
+}
+
+fn nextgen_r45_ask(key: &str) {
+    if !nextgen_r45_enabled() { return; }
+    let mut guard = R45_CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    let m = guard.get_or_insert_with(HashMap::new);
+    if m.len() < R44_HISTORY_CAP && !m.contains_key(key) {
+        m.insert(key.to_owned(), R45Stat { sessions: 1, cost_ms: 0 });
+        R48_REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn nextgen_r45_cost(key: &str, elapsed: Duration) {
+    if !nextgen_r45_enabled() { return; }
+    let mut guard = R45_CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(row) = guard.as_mut().and_then(|m| m.get_mut(key)) {
+        let cost = elapsed.as_millis().min(30_000) as u32;
+        if cost > row.cost_ms {
+            row.cost_ms = cost;
+            R48_REVISION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn nextgen_r45_save(last_revision: &mut u64) {
+    if !nextgen_r45_enabled() { return; }
+    let (current, revision) = {
+        let guard = R45_CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        let revision = R48_REVISION.load(Ordering::Relaxed);
+        if revision == *last_revision { return; }
+        let Some(m) = guard.as_ref() else { return; };
+        (m.clone(), revision)
+    };
+    if current.is_empty() { return; }
+    let mut merged = nextgen_r45_prior().clone();
+    for (key, stat) in current {
+        let row = merged.entry(key).or_default();
+        row.sessions = row.sessions.saturating_add(1).min(255);
+        // Only update cost if an actual creation was observed this session.
+        if stat.cost_ms > 0 { row.cost_ms = if row.cost_ms == 0 { stat.cost_ms } else { (row.cost_ms * 3 + stat.cost_ms) / 4 }; }
+    }
+    let mut text = String::new();
+    for (key, row) in nextgen_r45_rank(&merged).into_iter().take(R44_HISTORY_CAP) {
+        use std::fmt::Write;
+        let _ = writeln!(text, "{} {} {}", key, row.sessions, row.cost_ms);
+    }
+    if let Some(dir) = super::blobs::dir() {
+        // Advisory file only; loss/corruption cannot change driver cache keys.
+        if let Err(e) = std::fs::write(dir.join("nextgen-r45-history.txt"), text) {
+            tracing::warn!(error = %e, "NextGen R45 history write failed");
+        } else {
+            *last_revision = revision;
+            tracing::info!(revision, "NextGen R48 ranked history saved");
+        }
+    }
+}
+
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
+        let mut list = super::created::list();
+        if nextgen_r45_enabled() && std::env::var_os("NEXTGEN_PREDICTIVE_PIPELINES").is_some_and(|v| v == "1") && !nextgen_r45_top().is_empty() {
+            let top = nextgen_r45_top();
+            list.sort_by_cached_key(|item| !top.contains(&item.key()));
+            tracing::info!(learned = top.len(), "NextGen R47 historical pipeline ordering enabled");
+        }
         let containers = super::created::containers();
         let with_variant = super::created::quads();
+        let exact = nextgen_exact_quad_variants();
         let target_sets: HashSet<String> = list
             .iter()
             .filter(|listed| with_variant.contains(&listed.key()))
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut queued, mut variants, mut without_shader, mut speculative_skipped] = [0u64; 4];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -998,8 +1205,11 @@ fn listed() {
                 continue;
             };
             let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            let target_match = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
+            let seen = with_variant.contains(p.key());
+            let variant = nextgen_warm_variant(exact, seen, target_match);
+            speculative_skipped += u64::from(exact && target_match && !seen);
             queue(&p);
             queued += 1;
             if variant {
@@ -1011,6 +1221,8 @@ fn listed() {
             listed = list.len(),
             queued,
             quad_mask_variants = variants,
+            nextgen_exact_quad = exact,
+            nextgen_speculative_skipped = speculative_skipped,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -1105,8 +1317,16 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
+        let mut history_tick = Instant::now();
+        let mut history_saved = 0usize;
+        let mut ranked_revision = 0u64;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if history_tick.elapsed() >= Duration::from_secs(20) {
+                nextgen_r44_save(&mut history_saved);
+                nextgen_r45_save(&mut ranked_revision);
+                history_tick = Instant::now();
+            }
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1261,7 +1481,7 @@ impl Queue {
 
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
-    fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+    fn push(&mut self, p: &Arc<Pending>, priority: u8, learned: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -1271,6 +1491,8 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
+        } else if learned {
+            self.queued.push_front(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -1353,13 +1575,26 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    let learned = priority != REQUESTED && !p.computes() && nextgen_r45_enabled() && nextgen_r45_top().contains(&p.key);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    if let Some(new) = queue.push(p, priority, learned) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        if nextgen_r46_enabled() || nextgen_wake_all(bulk_building(), priority) {
+            AVAILABLE.notify_all();
+        } else {
+            AVAILABLE.notify_one();
+        }
     }
+}
+
+// During gameplay workers have different eligibility. A notify_one can
+// select an ineligible worker which goes straight back to sleep. During
+// bulk work all workers are eligible, so keep the cheaper single wake for
+// ordinary background jobs. Demand jobs always wake eligible waiters.
+fn nextgen_wake_all(bulk: bool, priority: u8) -> bool {
+    !bulk || priority == REQUESTED
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
@@ -1388,25 +1623,117 @@ fn in_world_requested_cap() -> usize {
     })
 }
 
+// R46: opt-in memory-pressure admission, before a worker claims a job.
+// Caps apply only to worker threads, never title-thread emergency claims.
+fn nextgen_r46_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NEXTGEN_ADAPTIVE_PIPELINE_WORKERS").is_some_and(|v| v == "1"))
+}
+
+fn nextgen_r46_level(headroom: Option<(u64, u64)>, old: u8) -> u8 {
+    const G: u64 = 1 << 30;
+    let Some((physical, commit)) = headroom else { return 0; };
+    if physical < G || commit < 4 * G { return 0; }
+    if old == 0 && (physical < 2 * G || commit < 6 * G) { return 0; }
+    if physical < 3 * G || commit < 6 * G { return 1; }
+    if old < 2 && (physical < 4 * G || commit < 8 * G) { return 1; }
+    2
+}
+
+fn nextgen_r46_caps(level: u8, bulk: bool, background: usize, requested: usize) -> (usize, usize) {
+    if bulk {
+        let cap = match level { 0 => 2, 1 => 4, _ => usize::MAX };
+        (cap, cap)
+    } else {
+        let bg = if level < 2 { background.min(1) } else { background };
+        let req = if level == 0 { requested.min(2) } else { requested };
+        (bg.max(1), req.max(bg).max(1))
+    }
+}
+
+fn nextgen_r49_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NEXTGEN_CPU_PIPELINE_WORKERS").is_some_and(|v| v == "1"))
+}
+
+fn nextgen_r49_busy(old: [u64; 3], now: [u64; 3]) -> Option<u64> {
+    let idle = now[0].checked_sub(old[0])?;
+    let total = now[1].checked_sub(old[1])?.checked_add(now[2].checked_sub(old[2])?)?;
+    if total == 0 || idle > total { return None; }
+    Some(((total - idle) as u128 * 100 / total as u128) as u64)
+}
+
+fn nextgen_r49_times() -> Option<[u64; 3]> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime { low: u32, high: u32 }
+    unsafe extern "system" {
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+    let z = FileTime { low: 0, high: 0 };
+    let (mut idle, mut kernel, mut user) = (z, z, z);
+    // SAFETY: three valid writable FILETIME structures.
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 { return None; }
+    Some([idle, kernel, user].map(|t| (u64::from(t.high) << 32) | u64::from(t.low)))
+}
+
+fn nextgen_r49_cap(bg: usize, bulk: bool, busy: Option<u64>) -> usize {
+    if bulk { return bg; }
+    match busy { Some(n) if n >= 90 => bg.min(1), _ => bg }
+}
+
+fn nextgen_r49_sample() -> Option<u64> {
+    static SAMPLE: Mutex<Option<(Instant, [u64; 3], Option<u64>)>> = Mutex::new(None);
+    let mut sample = SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, _, busy)) = *sample {
+        if at.elapsed() < Duration::from_secs(1) { return busy; }
+    }
+    let now = nextgen_r49_times()?;
+    let busy = sample.as_ref().and_then(|(_, old, _)| nextgen_r49_busy(*old, now));
+    *sample = Some((Instant::now(), now, busy));
+    busy
+}
+
+fn nextgen_r46_sample() -> u8 {
+    static SAMPLE: Mutex<Option<(Instant, u8)>> = Mutex::new(None);
+    let mut sample = SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, level)) = *sample {
+        if at.elapsed() < Duration::from_millis(250) { return level; }
+    }
+    let old = sample.as_ref().map_or(2, |(_, level)| *level);
+    let headroom = memory_headroom();
+    let level = nextgen_r46_level(headroom, old);
+    if sample.is_none() || old != level {
+        tracing::info!(level, physical_mib = headroom.map(|h| h.0 >> 20), commit_mib = headroom.map(|h| h.1 >> 20), "NextGen R46 pipeline worker pressure");
+    }
+    *sample = Some((Instant::now(), level));
+    level
+}
+
 fn next(worker: usize) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
+    let adaptive = nextgen_r46_enabled();
     loop {
-        // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
-        // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
-        // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
-        let popped = if bulk_building() || worker < cap {
-            queue.pop(worker)
-        } else if worker < req_cap {
-            queue.pop_requested(worker)
+        // Sample before taking QUEUE, so OS queries never hold the queue lock.
+        let level = if adaptive { nextgen_r46_sample() } else { 2 };
+        let cpu = if adaptive && nextgen_r49_enabled() { nextgen_r49_sample() } else { None };
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let bulk = bulk_building();
+        let (bg, req) = if adaptive { nextgen_r46_caps(level, bulk, cap, req_cap) }
+            else if bulk { (usize::MAX, usize::MAX) } else { (cap, req_cap) };
+        let bg = nextgen_r49_cap(bg, bulk, cpu);
+        // Even an ineligible worker must retire the shader claims of its last job.
+        if adaptive { queue.done(worker); }
+        let popped = if worker < bg { queue.pop(worker) }
+            else if worker < req { queue.pop_requested(worker) } else { None };
+        if let Some(p) = popped { return p; }
+        if adaptive {
+            // A timed recheck permits recovery without another queue insertion.
+            drop(AVAILABLE.wait_timeout(queue, Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner()));
         } else {
-            None
-        };
-        if let Some(p) = popped {
-            return p;
+            drop(AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner()));
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1436,6 +1763,10 @@ fn worker_count() -> usize {
 
 /// Remaining Windows system commit headroom (`MEMORYSTATUSEX::ullAvailPageFile`).
 fn avail_commit_bytes() -> Option<u64> {
+    memory_headroom().map(|(_, commit)| commit)
+}
+
+fn memory_headroom() -> Option<(u64, u64)> {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -1464,7 +1795,7 @@ fn avail_commit_bytes() -> Option<u64> {
     };
     // SAFETY: valid initialized MEMORYSTATUSEX with dw_length == 64.
     let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
-    (ok != 0).then_some(mem.ull_avail_page_file)
+    (ok != 0).then_some((mem.ull_avail_phys, mem.ull_avail_page_file))
 }
 
 /// The commit headroom under which bulk compilation is throttled to
@@ -1817,7 +2148,7 @@ fn workers() -> bool {
                         sync_worker_priority(bulk, &mut current_bulk);
                         if !bulk {
                             sync_driver_compiler_priority(false);
-                        } else {
+                        } else if !nextgen_r46_enabled() {
                             wait_for_commit_headroom(i);
                         }
                         let began = Instant::now();
@@ -1886,6 +2217,82 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn nextgen_r49_cpu_policy() {
+        assert_eq!(nextgen_r49_busy([0,0,0], [10,60,40]), Some(90));
+        assert_eq!(nextgen_r49_busy([0,0,0], [0,0,0]), None);
+        assert_eq!(nextgen_r49_busy([0,0,0], [100,10,0]), None);
+        assert_eq!(nextgen_r49_cap(3, false, Some(90)), 1);
+        assert_eq!(nextgen_r49_cap(3, true, Some(99)), 3);
+        assert_eq!(nextgen_r49_cap(3, false, None), 3);
+    }
+
+    #[test]
+    fn nextgen_r45_rank_and_parse() {
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let text = format!("{a} 2 50\n{b} 1 500\ninvalid 1 2\n{a} 999 1\n");
+        let m = nextgen_r45_parse(&text);
+        assert_eq!(m.len(), 2);
+        assert_eq!(nextgen_r45_rank(&m)[0].0.as_str(), b);
+        assert_eq!(m[a].sessions, 2);
+    }
+
+    #[test]
+    fn nextgen_r46_pressure_hysteresis() {
+        assert_eq!(nextgen_r46_level(None, 2), 0);
+        assert_eq!(nextgen_r46_level(Some((GIB/2, 8*GIB)), 2), 0);
+        assert_eq!(nextgen_r46_level(Some((2*GIB, 5*GIB)), 0), 0);
+        assert_eq!(nextgen_r46_level(Some((2*GIB, 6*GIB)), 0), 1);
+        assert_eq!(nextgen_r46_level(Some((3*GIB, 7*GIB)), 1), 1);
+        assert_eq!(nextgen_r46_level(Some((4*GIB, 8*GIB)), 1), 2);
+    }
+
+    #[test]
+    fn nextgen_r46_admission_caps() {
+        assert_eq!(nextgen_r46_caps(0, true, 2, 3), (2, 2));
+        assert_eq!(nextgen_r46_caps(1, true, 2, 3), (4, 4));
+        assert_eq!(nextgen_r46_caps(2, true, 2, 3), (usize::MAX, usize::MAX));
+        assert_eq!(nextgen_r46_caps(0, false, 2, 3), (1, 2));
+        assert_eq!(nextgen_r46_caps(2, false, 2, 3), (2, 3));
+    }
+
+    #[test]
+    fn nextgen_r44_history_validation() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let text = format!("{key}\ninvalid\n{key}\n");
+        let keys = nextgen_r44_keys(&text);
+        assert_eq!(keys.len(), 1);
+        assert!(keys.contains(key));
+        assert!(nextgen_r44_keys(&"bad\n".repeat(R44_HISTORY_CAP)).is_empty());
+    }
+
+    #[test]
+    fn nextgen_r44_memory_gate() {
+        assert!(!nextgen_r44_memory_ok(None));
+        assert!(!nextgen_r44_memory_ok(Some((4 * GIB - 1, 8 * GIB))));
+        assert!(!nextgen_r44_memory_ok(Some((8 * GIB, 6 * GIB - 1))));
+        assert!(nextgen_r44_memory_ok(Some((4 * GIB, 6 * GIB))));
+    }
+
+    #[test]
+    fn nextgen_r43_worker_wake_policy() {
+        assert!(!nextgen_wake_all(true, QUEUED));
+        assert!(nextgen_wake_all(true, REQUESTED));
+        assert!(nextgen_wake_all(false, QUEUED));
+        assert!(nextgen_wake_all(false, REQUESTED));
+    }
+
+    #[test]
+    fn nextgen_r43_variant_policy() {
+        for seen in [false, true] {
+            for target in [false, true] {
+                assert_eq!(nextgen_warm_variant(false, seen, target), target);
+                assert_eq!(nextgen_warm_variant(true, seen, target), seen);
+            }
+        }
+    }
 
     #[test]
     fn offline_compile_slots_follow_the_bulk_throttle() {

@@ -33,6 +33,8 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod adaptive;
+mod destinations;
 mod stats;
 mod store;
 
@@ -424,6 +426,8 @@ struct Lane {
     clock: u64,
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
+    /// Optional index of all queued and running address destinations.
+    destinations: Option<Box<destinations::Destinations>>,
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
@@ -729,7 +733,11 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            lane.running.remove(&job.seq);
+            if let Some(dest) = lane.running.remove(&job.seq) {
+                if let Some(index) = &mut lane.destinations {
+                    index.remove(dest);
+                }
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -759,7 +767,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -770,12 +778,64 @@ impl Lanes {
                 }
             }
         }
+        // Reuse small submission batches without retaining large bursts.
+        if lane.unsubmitted.capacity() > 128 {
+            lane.unsubmitted = Vec::new();
+        }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
 
+fn indexed_destinations() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NEXTGEN_STORAGE_INDEX").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "NextGen storage destination index");
+        on
+    })
+}
+
 impl Lane {
+    fn enqueue(&mut self, command: Command) {
+        if let (Some(index), Command::Read(request, _)) = (&mut self.destinations, &command) {
+            index.add(request.address_destination());
+        }
+        self.unsubmitted.push(command);
+    }
+
+    fn destination_in_flight(&self, at: usize, len: usize) -> bool {
+        if let Some(index) = &self.destinations {
+            return index.meets(at, len);
+        }
+        let end = at.saturating_add(len.max(1));
+        let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
+        self.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
+            || self.reads.iter().any(|r| meets(r.1.address_destination()))
+            || self.running.values().any(|&d| meets(d))
+    }
+
+    /// Cancel queued reads, keeping running reads indexed until finish.
+    /// Landing callbacks remain outside the scheduler lock, as before.
+    fn drop_waiting(&mut self) -> Vec<Destination> {
+        let mut dropped = Vec::new();
+        for command in self.unsubmitted.drain(..) {
+            if let Command::Read(request, into) = command {
+                if let Some(index) = &mut self.destinations {
+                    index.remove(request.address_destination());
+                }
+                if let Some(into) = into { dropped.push(into); }
+            }
+        }
+        for (_, request, _, into) in self.reads.drain(..) {
+            if let Some(index) = &mut self.destinations {
+                index.remove(request.address_destination());
+            }
+            if let Some(into) = into { dropped.push(into); }
+        }
+        dropped
+    }
+
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
             // 4 priority classes: -1=Low(0), 0=Normal(1), 1=High(2), 2=Realtime(3) (larpcity #4014).
@@ -783,6 +843,7 @@ impl Lane {
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
+            destinations: indexed_destinations().then(|| Box::new(destinations::Destinations::default())),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
@@ -845,22 +906,12 @@ fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut dropped = Vec::new();
     let mut lanes = scheduler.lock();
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
     lane.closed = true;
-    for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(_, Some(into)) = command {
-            dropped.push(into);
-        }
-    }
-    for (_, _, _, into) in lane.reads.drain(..) {
-        if let Some(into) = into {
-            dropped.push(into);
-        }
-    }
+    let dropped = lane.drop_waiting();
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -915,14 +966,8 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    let end = at.saturating_add(len.max(1));
-    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
     let lanes = scheduler.lock();
-    lanes.lanes.values().any(|l| {
-        l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
-            || l.reads.iter().any(|r| meets(r.1.address_destination()))
-            || l.running.values().any(|&d| meets(d))
-    })
+    lanes.lanes.values().any(|lane| lane.destination_in_flight(at, len))
 }
 
 // Request options.
@@ -1063,7 +1108,7 @@ fn queue(this: QueueRef, command: Command) {
         drop_unrun(command);
         return;
     };
-    lane.unsubmitted.push(command);
+    lane.enqueue(command);
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -1133,6 +1178,7 @@ impl ReadScratch {
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>, scratch: &mut ReadScratch) -> Result<Served, HRESULT> {
+    let _activity = adaptive::RequestInFlight::begin();
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1567,9 +1613,46 @@ mod queue_tests {
             .lanes
             .get_mut(&id)
             .unwrap()
-            .unsubmitted
-            .push(Command::Read(test_req(source_size, ZLIB), None));
+            .enqueue(Command::Read(test_req(source_size, ZLIB), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn nextgen_destination_index_tracks_enqueue_submit_finish_and_close() {
+        for indexed in [false, true] {
+            let mut lanes = test_lanes(16 << 20);
+            let mut lane = Lane::new(0, 16);
+            lane.destinations = indexed.then(|| Box::new(destinations::Destinations::default()));
+            let mut req = test_req(4096, ZLIB);
+            req.destination = 0x10000usize as *mut c_void;
+            lane.enqueue(Command::Read(req, None));
+            lane.enqueue(Command::Read(req, None));
+            assert!(lane.destination_in_flight(0x10000, 1));
+            assert!(!lane.destination_in_flight(0x11000, 1));
+            lanes.lanes.insert(1, lane);
+            lanes.submit(1);
+            let job = lanes.start().expect("first read");
+            assert!(lanes.lanes[&1].destination_in_flight(0x10000, 1));
+            let second = lanes.start().expect("second read");
+            lanes.finish(&job, Ok(()));
+            assert!(lanes.lanes[&1].destination_in_flight(0x10000, 1));
+            let mut queued = req;
+            queued.destination = 0x20000usize as *mut c_void;
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            lane.enqueue(Command::Read(queued, None));
+            lanes.submit(1);
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            queued.destination = 0x30000usize as *mut c_void;
+            lane.enqueue(Command::Read(queued, None));
+            assert!(lane.destination_in_flight(0x20000, 1));
+            assert!(lane.destination_in_flight(0x30000, 1));
+            assert!(lane.drop_waiting().is_empty());
+            assert!(!lane.destination_in_flight(0x20000, 1));
+            assert!(!lane.destination_in_flight(0x30000, 1));
+            assert!(lane.destination_in_flight(0x10000, 1));
+            lanes.finish(&second, Ok(()));
+            assert!(!lanes.lanes[&1].destination_in_flight(0x10000, 1));
+        }
     }
 
     #[test]

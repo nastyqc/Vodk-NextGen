@@ -17,4 +17,21 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("larp_d3d12ma");
+
+    println!("cargo:rerun-if-env-changed=NEXTGEN_DSTORAGE_SDK");
+    if std::env::var_os("CARGO_FEATURE_NEXTGEN_NATIVE_PROBE").is_some() {
+        let sdk = std::path::PathBuf::from(std::env::var_os("NEXTGEN_DSTORAGE_SDK")
+            .expect("NEXTGEN_DSTORAGE_SDK must name the DirectStorage 1.4 native SDK directory"));
+        assert!(sdk.join("include/dstorage.h").is_file(), "Missing DirectStorage SDK header");
+        println!("cargo:rerun-if-changed=src/nextgen_native_probe.cpp");
+        println!("cargo:rerun-if-changed={}", sdk.join("include/dstorage.h").display());
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None)
+            .include(sdk.join("include"))
+            .file("src/nextgen_native_probe.cpp")
+            .compile("nextgen_native_probe");
+        // No import library: the test loads an explicit DLL path dynamically.
+    }
 }

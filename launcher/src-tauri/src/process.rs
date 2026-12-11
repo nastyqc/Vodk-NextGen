@@ -21,6 +21,7 @@ use crate::{
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     Play,
+    Benchmark,
     Shaders,
     Profile,
 }
@@ -29,6 +30,7 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Self::Play => "Play",
+            Self::Benchmark => "Benchmark",
             Self::Shaders => "Prepare Shaders",
             Self::Profile => "NVIDIA Shader Profile",
         }
@@ -561,6 +563,7 @@ struct RunReport {
 }
 
 struct Output {
+    benchmark: Option<BenchmarkSpec>,
     app: AppHandle,
     log: File,
     status: Status,
@@ -585,6 +588,120 @@ impl Output {
             source: "launcher",
             text: text.into(),
         }]);
+    }
+}
+
+// Adapter for the existing WorldSmith benchmark: never synthesizes teleport inputs.
+// The unchanged Python script owns the ten-scene sequence and safety checks.
+#[derive(Clone)]
+struct BenchmarkSpec {
+    portable: PathBuf,
+    worldsmith: PathBuf,
+    python: PathBuf,
+    session: PathBuf,
+}
+
+fn ten_worldsmith_slots(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("settings.txt")) else { return false; };
+    let mut seen = [false; 10];
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let Some((key, value)) = line.trim().split_once('=') else { continue; };
+        let Some(index) = key.strip_prefix("slot").and_then(|s| s.parse::<usize>().ok()) else { continue; };
+        if !(1..=10).contains(&index) || key != format!("slot{index}") { continue; }
+        if seen[index - 1] { return false; }
+        let values: Vec<_> = value.split(',').map(|x| x.trim().parse::<f64>()).collect();
+        if values.len() != 5 || !values.iter().all(|v| v.as_ref().is_ok_and(|x| x.is_finite())) { return false; }
+        seen[index - 1] = true;
+    }
+    seen.into_iter().all(|v| v)
+}
+
+impl BenchmarkSpec {
+    fn prepare(base: &Path, engine: &Path) -> Result<Self> {
+        let portable = base.parent().context("Benchmark requires the portable launcher")?.to_path_buf();
+        let expected = portable.join("Engine").join("vodka.exe");
+        ensure!(expected.is_file() && engine.canonicalize()? == expected.canonicalize()?,
+            "Benchmark requires this portable's Engine/vodka.exe. Check Settings > Game & Paths.");
+        for name in ["Benchmark-WorldSmith-Auto.py", "BenchmarkTelemetry.py", "Measure-Scenes.py", "Extract-FrameReports.py"] {
+            ensure!(portable.join("Tools").join(name).is_file(), "Missing historical benchmark tool: {name}");
+        }
+        let local = portable.join("Settings").join("WorldSmith");
+        let worldsmith = if let Some(explicit) = std::env::var_os("WORLDSMITH_DATA_DIR").filter(|v| !v.is_empty()) {
+            PathBuf::from(explicit)
+        } else if ten_worldsmith_slots(&local) {
+            local
+        } else {
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA unavailable")?).join("worldsmith")
+        };
+        ensure!(ten_worldsmith_slots(&worldsmith), "Ten valid saved WorldSmith positions required: {}", worldsmith.display());
+        let mut chosen = None;
+        for (program, args) in [("python.exe", vec![]), ("py.exe", vec!["-3"])] {
+            let probe = command(program).args(&args).args(["-c", "import sys, ctypes; assert sys.version_info >= (3, 8); print(sys.executable)"])
+                .env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8")
+                .stdin(Stdio::null()).stderr(Stdio::null()).output();
+            if let Ok(probe) = probe
+                && probe.status.success()
+                && let Ok(text) = String::from_utf8(probe.stdout)
+            {
+                let path = PathBuf::from(text.trim());
+                if path.is_absolute() && path.is_file() { chosen = Some(path); break; }
+            }
+        }
+        let python = chosen.context("Python 3.8+ is required for the existing WorldSmith benchmark")?;
+        Ok(Self { portable, worldsmith, python, session: PathBuf::new() })
+    }
+
+    fn spawn(&self, pid: u32, ws_start: f64) -> Result<BenchmarkChild> {
+        let log = self.session.join("benchmark-worker.log");
+        let output = File::create(&log)?;
+        let error = output.try_clone()?;
+        let child = command(&self.python)
+            .arg("-u").arg(self.portable.join("Tools").join("Benchmark-WorldSmith-Auto.py"))
+            .args(["--full", "--auto", "--pid"]).arg(pid.to_string())
+            .arg("--ws-start").arg(format!("{ws_start:.6}"))
+            .arg("--log").arg(self.session.join("play.log"))
+            .env("WORLDSMITH_DATA_DIR", &self.worldsmith)
+            .env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8")
+            .current_dir(&self.portable).stdin(Stdio::null())
+            .stdout(Stdio::from(output)).stderr(Stdio::from(error)).spawn()
+            .context("Starting the original WorldSmith benchmark")?;
+        Ok(BenchmarkChild { child, log, logs: self.portable.join("Logs") })
+    }
+}
+
+struct BenchmarkChild {
+    child: Child,
+    log: PathBuf,
+    logs: PathBuf,
+}
+
+impl BenchmarkChild {
+    fn poll(&mut self) -> Result<Option<Result<String>>> {
+        let Some(exit) = self.child.try_wait()? else { return Ok(None); };
+        let result = (|| -> Result<String> {
+            let text = fs::read_to_string(&self.log).context("Reading benchmark worker log")?;
+            let tail = text.lines().last().unwrap_or("No worker output");
+            ensure!(exit.success(), "WorldSmith worker exited: {exit}; {tail}; log: {}", self.log.display());
+            let path = text.lines().rev().find_map(|line| line.strip_prefix("Report: "))
+                .context(format!("No completed benchmark report; {tail}; log: {}", self.log.display()))?;
+            let dir = PathBuf::from(path.trim()).canonicalize()?;
+            ensure!(dir.starts_with(self.logs.canonicalize()?), "Unexpected benchmark report directory");
+            let report: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("report.json"))?)?;
+            ensure!(report["status"].as_str() == Some("completed"), "WorldSmith benchmark incomplete: {}; report: {}", report["error"], dir.display());
+            let scenes = report["scenes"].as_array().context("Missing benchmark scenes")?;
+            ensure!(scenes.len() == 10 && scenes.iter().enumerate().all(|(i, scene)| scene["slot"].as_u64() == Some((i + 1) as u64) && scene["samples"].as_u64().unwrap_or(0) > 0), "Benchmark requires ten measured scenes");
+            Ok(dir.display().to_string())
+        })();
+        Ok(Some(result))
+    }
+}
+
+impl Drop for BenchmarkChild {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -618,8 +735,16 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let first = prepare_command(&config, &root, kind)?;
-        if kind == Kind::Play {
+        let benchmark = if kind == Kind::Benchmark {
+            Some(BenchmarkSpec::prepare(base, &config.paths.larp_exe)?)
+        } else {
+            None
+        };
+        let mut first = prepare_command(&config, &root, kind)?;
+        if let Some(spec) = &benchmark {
+            first.env("WORLDSMITH_DATA_DIR", &spec.worldsmith);
+        }
+        if matches!(kind, Kind::Play | Kind::Benchmark) {
             settings::save(&config.paths.data_dir, &changes)?;
         }
         let logs = config::logs_dir(base);
@@ -633,6 +758,7 @@ impl Runner {
             .create_new(true)
             .open(session.join("play.log"))?;
         let mut output = Output {
+            benchmark: benchmark.map(|mut spec| { spec.session = session.clone(); spec }),
             app,
             log,
             status: Status {
@@ -706,7 +832,7 @@ impl Runner {
     ) -> Result<RunReport> {
         let kind = output.status.kind;
         match kind {
-            Kind::Play => {
+            Kind::Play | Kind::Benchmark => {
                 warn_foreign_shaders(config, root, output);
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
             }
@@ -757,13 +883,36 @@ impl Runner {
     fn execute(&self, mut command: Command, output: &mut Output) -> Result<RunReport> {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
+        let ws_start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?.as_secs_f64();
         let mut child = command.spawn().context("Starting vodka.exe")?;
+        let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);
         drop(active);
 
-        if output.status.kind == Kind::Play {
+        let mut benchmark_child = None;
+        let mut benchmark_result: Option<Result<String>> = None;
+        if let Some(spec) = output.benchmark.clone() {
+            output.note(format!("Benchmark PID {pid}; WorldSmith: {}; game log: {}",
+                spec.worldsmith.display(), spec.session.join("play.log").display()));
+            for name in ["NEXTGEN_MEMORY", "NEXTGEN_RESIDENCY", "NEXTGEN_STORAGE_INDEX", "NEXTGEN_ADAPTIVE_STREAMING", "NEXTGEN_NATIVE_CACHE", "NEXTGEN_NATIVE_GDEFLATE"] {
+                output.note(format!("Benchmark inherited {name}={}", std::env::var(name).unwrap_or_else(|_| "<unset>".into())));
+            }
+            match spec.spawn(pid, ws_start) {
+                Ok(helper) => {
+                    output.note(format!("WorldSmith benchmark log: {}", helper.log.display()));
+                    benchmark_child = Some(helper);
+                    output.message("Benchmark: load your save, keep game focused (F12 cancels)");
+                }
+                Err(error) => {
+                    output.note(format!("Benchmark could not start: {error:#}"));
+                    output.message("Benchmark could not start. Close the game; see Console.");
+                    benchmark_result = Some(Err(error));
+                }
+            }
+        } else if output.status.kind == Kind::Play {
             output.message("Game running");
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
@@ -831,6 +980,30 @@ impl Runner {
             if let Some(message) = update {
                 output.message(message);
             }
+            if let Some(helper) = benchmark_child.as_mut() {
+                if benchmark_result.is_none() {
+                    match helper.poll() {
+                        Ok(Some(result)) => {
+                            match &result {
+                                Ok(path) => {
+                                    output.note(format!("Benchmark completed: {path}"));
+                                    output.message("Benchmark completed. If the game remains open, close it normally.");
+                                }
+                                Err(error) => {
+                                    output.note(format!("Benchmark incomplete: {error:#}"));
+                                    output.message("Benchmark incomplete. See Console; close the game normally.");
+                                }
+                            }
+                            benchmark_result = Some(result);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            output.note(format!("Benchmark helper error: {error:#}"));
+                            benchmark_result = Some(Err(error));
+                        }
+                    }
+                }
+            }
             if exit.is_none() {
                 exit = self
                     .active
@@ -852,6 +1025,26 @@ impl Runner {
             }
         }
         self.active.lock().unwrap().child = None;
+        if output.benchmark.is_some() && !self.active.lock().unwrap().cancelled {
+            // The historical Python helper may still be saving its report after WM_CLOSE.
+            if benchmark_result.is_none() {
+                if let Some(helper) = benchmark_child.as_mut() {
+                    let deadline = Instant::now() + Duration::from_secs(35);
+                    while Instant::now() < deadline {
+                        if self.active.lock().unwrap().cancelled { break; }
+                        if let Some(result) = helper.poll()? {
+                            benchmark_result = Some(result);
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+            if !self.active.lock().unwrap().cancelled {
+                let report = benchmark_result.context("Benchmark did not finish; see benchmark-worker.log")??;
+                output.note(format!("Verified benchmark report: {report}"));
+            }
+        }
         Ok(RunReport {
             exit: exit.unwrap(),
             unknown_prepare,
@@ -1244,5 +1437,23 @@ mod tests {
         // (a managed key matches whatever case the variable was set in)
         assert!(is_managed_larp_env("LARP_RESOLUTION"));
         assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+    }
+}
+
+#[cfg(test)]
+mod benchmark_tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_requires_ten_unique_finite_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.txt");
+        let slots: String = (1..=10).map(|i| format!("slot{i}=1,2,3,4,0\n")).collect();
+        fs::write(&path, format!("\u{feff}{slots}")).unwrap();
+        assert!(ten_worldsmith_slots(dir.path()));
+        fs::write(&path, slots.replace("slot10=1,2,3,4,0", "slot10=NaN,2,3,4,0")).unwrap();
+        assert!(!ten_worldsmith_slots(dir.path()));
+        fs::write(&path, slots.replace("slot10=", "slot9=")).unwrap();
+        assert!(!ten_worldsmith_slots(dir.path()));
     }
 }

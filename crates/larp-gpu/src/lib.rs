@@ -29,6 +29,12 @@ pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
+mod residency;
+mod nextgen_memory;
+#[cfg(all(test, windows, feature = "nextgen-native-probe"))]
+mod nextgen_native_probe;
+#[cfg(all(windows, feature = "nextgen-native-cache"))]
+mod nextgen_native_cache;
 mod sparse;
 pub mod cardmem;
 mod hostmem;

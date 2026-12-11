@@ -6507,7 +6507,7 @@ fn read_backs(list: &HostList) {
 
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
-fn hand_back(back: &[Declared]) {
+fn hand_back(back: &mut [Declared]) {
     let _zone = larp_tracy::zone!("hand back what shaders wrote");
     // Every range first (the pieces that differ, found on several threads),
     // then the merges, in order. Each byte compared once: the world
@@ -6517,21 +6517,17 @@ fn hand_back(back: &[Declared]) {
     // touch are joined: what lies between two was not given to shaders
     // (the snapshot does not hold it).
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    for (shadow, declared) in back {
+    for (shadow, declared) in back.iter_mut() {
         if shadow.carded() {
             // Done before (`Host::card_back`).
             continue;
         }
-        // Borrow already ordered declarations; only allocate for unsorted input.
-        let mut sorted;
-        let ordered = if declared.is_sorted() {
-            declared.as_slice()
-        } else {
-            sorted = declared.clone();
-            sorted.sort_unstable();
-            sorted.as_slice()
-        };
-        let mut ranges = ordered.iter().copied();
+        // The synchronous submission owns these declarations. Sort in place;
+        // preserve every exact range for copy_back_done (no in-place merging).
+        if !declared.is_sorted() {
+            declared.sort_unstable();
+        }
+        let mut ranges = declared.iter().copied();
         if let Some((mut from, mut to)) = ranges.next() {
             for (next_from, next_to) in ranges {
                 if next_from <= to {
@@ -7749,7 +7745,10 @@ impl Host {
                     for rop in wave_ops.drain(..) {
                         match rop {
                             ResolvedOp::Upload { op_idx, into } => {
-                                if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
+                                if let Op::Upload { buffer, copies, native, .. } = &ops[op_idx] {
+                                    if *native {
+                                        list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                                    }
                                     for &(subresource, footprint) in copies {
                                         let to = D3D12_TEXTURE_COPY_LOCATION {
                                             pResource: std::mem::transmute_copy(&seen[into].texture),
@@ -7762,6 +7761,9 @@ impl Host {
                                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                                         };
                                         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    }
+                                    if *native {
+                                        list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                                     }
                                 }
                             }
@@ -9493,6 +9495,10 @@ impl Host {
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
+        // No completed-value query or waited lock can reveal a flight above floor.
+        if latest <= floor {
+            return None;
+        }
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
@@ -9768,10 +9774,13 @@ impl Host {
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
         let sent = {
-            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            // Every detached list occurs at least once in `order`. Any
-            // extra entry reuses the same native recording.
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), submitted)
+            // Preserve split-submission locking and the existing uniqueness flag.
+            if let [i] = order.as_slice() {
+                self.submit(&[lists[*i].host()], true, false, queue, after, order.len() == lists.len(), submitted)
+            } else {
+                let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+                self.submit(&runs, true, false, queue, after, order.len() == lists.len(), submitted)
+            }
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -10074,7 +10083,8 @@ impl Host {
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
         if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
+            // reserve() is relative to length (zero after clear), not capacity.
+            lists.reserve(2 * runs.len());
         }
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
@@ -10390,7 +10400,7 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let back = declared_writes(runs);
+        let mut back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
@@ -10699,7 +10709,7 @@ impl Host {
         if let Some(card) = &card {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
-        hand_back(&back);
+        hand_back(&mut back);
         if let Some(card) = card {
             self.card_done(card);
         }

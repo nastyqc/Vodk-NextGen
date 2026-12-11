@@ -36,7 +36,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
-use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
+use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, adaptive};
+use std::time::Instant;
 
 /// `LARP_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
 /// as well and the two compared.
@@ -49,6 +50,8 @@ pub(crate) fn check() -> bool {
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
 /// The layout of the two files.
 const FORMAT: u32 = 1;
+const ADAPTIVE_FORMAT: u32 = 2;
+const COMPRESSED: u32 = 1 << 31;
 /// Magic and identity.
 const HEADER: u64 = 48;
 const KEY: usize = 48;
@@ -58,7 +61,6 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
-const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
@@ -130,6 +132,7 @@ type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 struct Store {
     data: PathBuf,
     cap: u64,
+    adaptive: bool,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
     queue: Mutex<VecDeque<Entry>>,
@@ -141,6 +144,7 @@ impl Store {
         Self {
             data: dir.join("data.bin"),
             cap,
+            adaptive: false,
             index: RwLock::new(IndexMap::default()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
@@ -157,8 +161,10 @@ struct Loc {
 }
 
 impl Loc {
+    fn compressed(&self) -> bool { self.len & COMPRESSED != 0 }
+    fn payload_len(&self) -> usize { (self.len & !COMPRESSED) as usize }
     fn record_len(&self) -> u64 {
-        (RECORD_HEAD + self.path_len as usize + self.len as usize) as u64
+        RECORD_HEAD as u64 + u64::from(self.path_len) + self.payload_len() as u64
     }
 }
 
@@ -178,9 +184,22 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
 
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
-pub(crate) fn open(dir: PathBuf) {
+pub(crate) fn open(mut dir: PathBuf) {
+    let mut on = adaptive::enabled();
+    if on {
+        let separate = dir.join("nextgen-zstd-v2");
+        match std::fs::create_dir_all(&separate) {
+            Ok(()) => dir = separate,
+            Err(error) => {
+                tracing::warn!(%error, "NextGen adaptive store unavailable; using legacy cache");
+                on = false;
+            }
+        }
+    }
+    tracing::info!(adaptive = on, dir = %dir.display(), "NextGen storage cache");
     let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
-    let store = Store::new(&dir, cap);
+    let mut store = Store::new(&dir, cap);
+    store.adaptive = on;
     if STORE.set(store).is_err() {
         return;
     }
@@ -209,9 +228,9 @@ pub(crate) fn open(dir: PathBuf) {
 /// tables), which fix an entry's bytes. A change to what a key means or
 /// to the stages before the decoder (`super::unpacked_source`) raises
 /// [`FORMAT`].
-fn identity() -> [u8; 32] {
+fn identity(format: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&FORMAT.to_le_bytes());
+    hash.update(&format.to_le_bytes());
     for part in larp_formats::bcpack::IDENTITY {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
@@ -271,7 +290,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let (data, index) = (open("data.bin")?, open("index.bin")?);
     let mut header = [0u8; HEADER as usize];
     header[..16].copy_from_slice(MAGIC);
-    header[16..].copy_from_slice(&identity());
+    header[16..].copy_from_slice(&identity(if store.adaptive { ADAPTIVE_FORMAT } else { FORMAT }));
     let ours = |file: &std::fs::File| {
         let mut found = [0u8; HEADER as usize];
         read_all_at(file, &mut found, 0).is_ok() && found == header
@@ -316,6 +335,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 crc: word(KEY + 16),
             };
             if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
+                || (!store.adaptive && loc.compressed())
                 || loc.offset < HEADER
                 || loc.offset.saturating_add(loc.record_len()) > data_len
             {
@@ -368,24 +388,38 @@ enum WriteOutcome {
 /// Appends one entry to `files` and publishes it into `store.index`, reusing
 /// `write_buf` across calls to avoid per-entry heap allocations and extra
 /// `seek_write` syscalls.
+#[cfg(test)]
 fn append_entry(
     store: &Store,
     files: &mut Files,
     entry: &Entry,
     write_buf: &mut Vec<u8>,
 ) -> std::io::Result<WriteOutcome> {
+    append_encoded(store, files, entry, write_buf, None)
+}
+
+fn append_encoded(
+    store: &Store,
+    files: &mut Files,
+    entry: &Entry,
+    write_buf: &mut Vec<u8>,
+    compressed: Option<&[u8]>,
+) -> std::io::Result<WriteOutcome> {
     if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
         return Ok(WriteOutcome::Duplicate);
     }
-    let bytes = &entry.bytes.0;
+    let decoded = &entry.bytes.0;
+    let compressed = compressed.filter(|_| store.adaptive);
+    let bytes = compressed.unwrap_or(decoded);
     let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
         return Ok(WriteOutcome::Oversized);
     };
+    if len >= COMPRESSED { return Ok(WriteOutcome::Oversized); }
     let loc = Loc {
         offset: files.data_end,
         path_len,
-        len,
-        crc: zlib_rs::crc32::crc32(0, bytes),
+        len: len | if compressed.is_some() { COMPRESSED } else { 0 },
+        crc: zlib_rs::crc32::crc32(0, decoded),
     };
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
         return Ok(WriteOutcome::OverCap);
@@ -428,7 +462,7 @@ fn append_entry(
         index.len()
     };
     STORED.fetch_add(1, Relaxed);
-    STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+    STORED_BYTES.fetch_add(decoded.len() as u64, Relaxed);
     ENTRIES.store(entries as u64, Relaxed);
     DATA_END.store(files.data_end, Relaxed);
     Ok(WriteOutcome::Stored)
@@ -439,6 +473,7 @@ fn append_entry(
 /// any write error so late-enqueued entries do not overwrite or spam logs.
 fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
+    let mut compressor = adaptive::Compressor::new(store.adaptive);
     loop {
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,7 +488,12 @@ fn write(store: &Store, mut files: Files) {
                 }
             }
         };
-        match append_entry(store, &mut files, &entry, &mut write_buf) {
+        if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
+            DUPLICATES.fetch_add(1, Relaxed);
+            continue;
+        }
+        let packed = compressor.pack(&entry.bytes.0);
+        match append_encoded(store, &mut files, &entry, &mut write_buf, packed) {
             Ok(WriteOutcome::Stored) => {}
             Ok(WriteOutcome::Duplicate) => {
                 DUPLICATES.fetch_add(1, Relaxed);
@@ -597,7 +637,9 @@ impl Reader {
     }
 
     fn return_scratch(&mut self, buf: Vec<u8>) {
-        if buf.capacity() <= SCRATCH_RETAIN_CAP && buf.capacity() > self.scratch.capacity() {
+        let cap = adaptive::retain_limit().min(SCRATCH_RETAIN_CAP);
+        if self.scratch.capacity() > cap { self.scratch = Vec::new(); }
+        if buf.capacity() <= cap && buf.capacity() > self.scratch.capacity() {
             self.scratch = buf;
         }
     }
@@ -670,7 +712,7 @@ impl Wanted<'_> {
         match self.read(store, loc) {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
-                HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                HIT_BYTES.fetch_add(stored.bytes().len() as u64, Relaxed);
                 Some(stored)
             }
             Err(Unread::NoReader) => {
@@ -691,8 +733,15 @@ impl Wanted<'_> {
     /// Reads and checks the record at `loc`, through this thread's own
     /// handle on the data file and reusable scratch buffer.
     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
+        let destination_size = u32::from_le_bytes(self.key.0[40..44].try_into().unwrap()) as usize;
+        if loc.path_len as usize != self.file.path.len()
+            || loc.payload_len() > destination_size
+            || (loc.compressed() && (!store.adaptive || loc.payload_len() > adaptive::MAX_BLOCK))
+        {
+            return Err(Unread::Bad);
+        }
         let need = loc.record_len() as usize;
-        let (mut record, read) = READER.with(|cell| {
+        let (record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
             let mut record = std::mem::take(&mut reader.scratch);
             let Some(file) = reader.file_for(&store.data) else {
@@ -702,7 +751,11 @@ impl Wanted<'_> {
             if record.len() < need {
                 record.resize(need, 0);
             }
+            let measure = store.adaptive.then(Instant::now);
             let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
+            if let Some(started) = measure.filter(|_| ok) {
+                adaptive::read_rate(need, started.elapsed());
+            }
             (record, Some(ok))
         });
         let Some(read) = read else {
@@ -714,14 +767,18 @@ impl Wanted<'_> {
             && slice[..4] == RECORD_MAGIC.to_le_bytes()
             && slice[4..8] == loc.path_len.to_le_bytes()
             && slice[8..RECORD_HEAD] == self.key.0
-            && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
-        if ok {
-            Ok(Stored { record, start, end: need })
-        } else {
-            READER.with(|cell| cell.borrow_mut().return_scratch(std::mem::take(&mut record)));
-            Err(Unread::Bad)
+            && slice[RECORD_HEAD..start] == *self.file.path.as_bytes();
+        if !ok || (!loc.compressed() && zlib_rs::crc32::crc32(0, &slice[start..]) != loc.crc) {
+            READER.with(|cell| cell.borrow_mut().return_scratch(record));
+            return Err(Unread::Bad);
         }
+        if !loc.compressed() { return Ok(Stored { record, start, end: need }); }
+        let decoded = unpack_record(&record[start..need], destination_size, loc.crc);
+        READER.with(|cell| cell.borrow_mut().return_scratch(record));
+        decoded.map(|record| {
+            let end = record.len();
+            Stored { record, start: 0, end }
+        })
     }
 
     /// A copy of `bytes` for the writer, if its queue has room for them.
@@ -734,8 +791,11 @@ impl Wanted<'_> {
             return None;
         }
         let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
-            PENDING.fetch_sub(n, Relaxed);
+        let on = adaptive::enabled();
+        let limit = adaptive::queue_limit(on, !on || adaptive::ram_available());
+        if PENDING.fetch_update(Relaxed, Relaxed, |pending| {
+            pending.checked_add(n).filter(|&total| total <= limit)
+        }).is_err() {
             DROPPED.fetch_add(1, Relaxed);
             return None;
         }
@@ -784,6 +844,18 @@ impl Wanted<'_> {
             );
         }
     }
+}
+
+fn unpack_record(packed: &[u8], destination_size: usize, crc: u32) -> Result<Vec<u8>, Unread> {
+    let (header, data) = packed.split_first_chunk::<4>().ok_or(Unread::Bad)?;
+    let size = u32::from_le_bytes(*header) as usize;
+    if size == 0 || size > destination_size || size > adaptive::MAX_BLOCK { return Err(Unread::Bad); }
+    let began = Instant::now();
+    let mut decoded = vec![0u8; size];
+    let n = zstd::bulk::decompress_to_buffer(data, &mut decoded[..]).map_err(|_| Unread::Bad)?;
+    if n != size || zlib_rs::crc32::crc32(0, &decoded) != crc { return Err(Unread::Bad); }
+    adaptive::decode_rate(n, began.elapsed());
+    Ok(decoded)
 }
 
 /// The store's line of the diagnostics report.
@@ -892,6 +964,32 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn nextgen_zstd_roundtrip_and_corruption() {
+        let dir = TempDir::new("nextgen-zstd");
+        let mut store = Store::new(&dir.0, 64 << 20);
+        store.adaptive = true;
+        let mut files = load(&store, &dir.0).unwrap();
+        let file = fake_file("textures.rpf");
+        let bytes = vec![0x5a; 64 << 10];
+        let entry = make_entry(&file, 0, bytes.clone());
+        let mut packed = (bytes.len() as u32).to_le_bytes().to_vec();
+        packed.extend(zstd::bulk::compress(&bytes, 1).unwrap());
+        assert!(matches!(append_encoded(&store, &mut files, &entry, &mut Vec::new(), Some(&packed)).unwrap(), WriteOutcome::Stored));
+        let wanted = Wanted { key: entry.key, file: &file };
+        assert_eq!(wanted.get_from(&store).unwrap().bytes(), bytes.as_slice());
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+        let mut reloaded = Store::new(&dir.0, 64 << 20);
+        reloaded.adaptive = true;
+        let _files = load(&reloaded, &dir.0).unwrap();
+        assert_eq!(wanted.get_from(&reloaded).unwrap().bytes(), bytes.as_slice());
+        let crc = zlib_rs::crc32::crc32(0, &bytes);
+        assert!(unpack_record(&packed, bytes.len() - 1, crc).is_err());
+        assert!(unpack_record(&packed, bytes.len(), crc ^ 1).is_err());
+        assert!(unpack_record(&packed[..4], bytes.len(), crc).is_err());
     }
 
     #[test]

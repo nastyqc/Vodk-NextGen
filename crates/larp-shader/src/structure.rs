@@ -257,18 +257,43 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let mut seen: Set<Bool> = Set::default();
-        let mut have: Set<u32> = Set::default();
+        // Most masks visit few nodes. Avoid hash table allocations for these,
+        // preserving the exact first-visit order used by given(). Large masks
+        // switch once to the original hash-based traversal.
+        const SMALL: usize = 32;
+        let mut small_seen = [Bool::FALSE; SMALL];
+        let mut count = 0;
+        let mut large: Option<(Set<Bool>, Set<u32>)> = None;
         let (mut vars, mut stack) = (Vec::new(), vec![b]);
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || !seen.insert(b) {
+            if v == TERMINAL {
                 continue;
             }
-            if have.insert(v) {
-                vars.push(v);
+            if large.is_none() && count == SMALL {
+                large = Some((small_seen.iter().copied().collect(), vars.iter().copied().collect()));
             }
-            stack.extend([lo, hi]);
+            if let Some((seen, have)) = &mut large {
+                if !seen.insert(b) {
+                    continue;
+                }
+                if have.insert(v) {
+                    vars.push(v);
+                }
+            } else {
+                if small_seen[..count].contains(&b) {
+                    continue;
+                }
+                small_seen[count] = b;
+                count += 1;
+                if !vars.contains(&v) {
+                    vars.push(v);
+                }
+            }
+            // The original LIFO order is high then low. Terminals contribute
+            // no variables or visited nodes, so need not be enqueued.
+            if lo.0 > Bool::TRUE.0 { stack.push(lo); }
+            if hi.0 > Bool::TRUE.0 { stack.push(hi); }
         }
         vars
     }

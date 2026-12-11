@@ -521,7 +521,7 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, native: bool },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -1439,6 +1439,40 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
+    // R33 only handles fully present ordinary 2D streaming reads. Loaded
+    // handles expose their upload mapping to the CPU and must never use this.
+    #[cfg(all(windows, feature = "nextgen-native-cache"))]
+    let native_key = if crate::nextgen_native_cache::enabled()
+        && count == DETILED_BYTES && !cpu && !hashes && image.is_none()
+        && whole && !d.misplaced && !layout.thick && !three_d
+        && layout.desc.dimension == larp_formats::texture::Dimension::Tex2d
+        && layout.desc.samples == 1 && hosted.desc().SampleDesc.Count == 1
+        && hosted.desc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && parts.len() == pieces.len()
+        && bytes.len() <= crate::nextgen_native_cache::MAX_ENTRY
+        && total <= crate::nextgen_native_cache::MAX_ENTRY as u64
+        && crate::nextgen_native_cache::eligible_size(total as usize)
+        && parts.iter().all(|&(level, _, _, f, rows, row_bytes)| {
+            layout.mips.get(level as usize).is_some_and(|m|
+                m.depth == 1 && f.Footprint.Depth == 1 && m.height == rows
+                && u64::from(m.width) * u64::from(layout.desc.element_bytes) == row_bytes)
+        })
+        && crate::nextgen_native_cache::may_probe()
+    {
+        Some(crate::nextgen_native_cache::key(bytes, layout, hosted.desc(), new, offset, total, &parts))
+    } else { None };
+    #[cfg(all(windows, feature = "nextgen-native-cache"))]
+    if let Some(key) = native_key
+        && let Some(buffer) = crate::nextgen_native_cache::take(&key, total as usize)
+    {
+        d.done.extend(parts.iter().map(|p| (p.0, p.1)));
+        for p in &parts {
+            add(count, u64::from(p.3.Footprint.RowPitch) * u64::from(p.4) * u64::from(p.3.Footprint.Depth));
+        }
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer,
+            copies: parts.iter().map(|p| (p.2, p.3)).collect(), native: true });
+        return d;
+    }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
@@ -1448,14 +1482,20 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        let relocated_layout;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
+            (&relocated_layout, 0)
+        };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1483,7 +1523,15 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        #[cfg(all(windows, feature = "nextgen-native-cache"))]
+        if copies.len() == parts.len() && d.done.len() == parts.len()
+            && !d.misplaced && let Some(key) = native_key
+        {
+            // SAFETY: this upload allocation is alive; all rows of every
+            // footprint were successfully detiled, and snapshot copies only rows.
+            unsafe { crate::nextgen_native_cache::store(key, data, total as usize, &parts); }
+        }
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, native: false });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
@@ -1565,15 +1613,15 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
-    if !kept.is_empty() {
+    let kept = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l));
+    if kept.clone().next().is_some() {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
-                for &level in &kept {
+                for level in kept.clone() {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
@@ -1600,7 +1648,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             None => {
                 whole = false;
                 premise(PLACE, || {
-                    format!("handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded")
+                    format!("handle {handle:#x} keeps levels {:?} it never held (its first change brought none): not uploaded", kept.clone().collect::<Vec<_>>())
                 });
             }
         }
@@ -1798,7 +1846,20 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = pressure_kept_limit(f.target(), f.used, self.limit, kept_cap());
+        let cap = kept_cap();
+
+        let legacy = pressure_kept_limit(
+            f.target(), f.used, self.limit, cap
+        );
+
+        self.limit = crate::nextgen_memory::texture_cache_limit(
+            f.target(),
+            f.used,
+            self.limit,
+            kept_limit(f.target(), None),
+            legacy,
+            cap,
+        );
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2737,21 +2798,14 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
         ranges.push((at, at + len));
     }
     ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
-        }
-    }
-    let noted: usize = merged.iter().map(|&(a, b)| b - a).sum();
-    let pages: Vec<(usize, usize)> = merged
-        .into_iter()
-        .filter_map(|(a, b)| {
-            let (a, b) = (a.next_multiple_of(SMALL), b / SMALL * SMALL);
-            (a < b).then_some((a, b))
-        })
-        .collect();
+    merge_page_ranges(&mut ranges);
+    let noted: usize = ranges.iter().map(|&(a, b)| b - a).sum();
+    ranges.retain_mut(|(a, b)| {
+        *a = a.next_multiple_of(SMALL);
+        *b = *b / SMALL * SMALL;
+        *a < *b
+    });
+    let pages = ranges;
     let given: usize = pages.iter().map(|&(a, b)| b - a).sum();
     add(SHARED_BYTES, (noted - given) as u64);
     pages
@@ -3075,5 +3129,38 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+}
+
+// Sorted input. Compact in place, preserving the union and avoiding a second allocation.
+fn merge_page_ranges(ranges: &mut Vec<(usize, usize)>) {
+    let mut used = 0usize;
+    for i in 0..ranges.len() {
+        let (a, b) = ranges[i];
+        if used > 0 && a <= ranges[used - 1].1 {
+            ranges[used - 1].1 = ranges[used - 1].1.max(b);
+        } else {
+            ranges[used] = (a, b);
+            used += 1;
+        }
+    }
+    ranges.truncate(used);
+}
+#[cfg(test)]
+#[test]
+fn nextgen_r50_merge_page_ranges() {
+    for mask in 0u32..1024 {
+        let mut input: Vec<_> = (0..10).filter(|i| mask & (1 << i) != 0)
+            .map(|i| (i * 3, i * 3 + (i % 4 + 1) * 2)).collect();
+        input.sort_unstable();
+        let mut reference: Vec<(usize, usize)> = Vec::new();
+        for &(a,b) in &input {
+            match reference.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => reference.push((a,b)),
+            }
+        }
+        merge_page_ranges(&mut input);
+        assert_eq!(input, reference);
     }
 }

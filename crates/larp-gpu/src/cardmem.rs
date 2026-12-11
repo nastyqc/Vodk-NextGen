@@ -361,10 +361,16 @@ pub(crate) fn add(what: usize, n: u64) {
 /// the last call.
 pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+
+    tracing::info!("{}", crate::nextgen_memory::telemetry());
     let mb = |b: u64| b >> 20;
     let Some(f) = figures() else {
         return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
     };
+    if nextgen_core::diagnostics::enabled() {
+        let snapshot = nextgen_core::diagnostics::snapshot(f.budget, f.target(), f.used);
+        tracing::info!("{}", snapshot);
+    }
     let mut by = [0u64; CLASSES.len()];
     for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
         by[class(pool) as usize] += bytes;

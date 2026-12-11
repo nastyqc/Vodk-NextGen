@@ -1,3 +1,22 @@
+## [3.0.0-rc.1] - 2026-12-11
+
+### Added
+
+- NextGen Core.
+- Persistent intelligent pipeline history.
+- Historical ranking and predictive pipeline ordering.
+- Adaptive CPU/RAM pipeline workers.
+- Adaptive memory and storage management.
+- Experimental native DirectStorage and GDeflate cache.
+- Integrated ten-scene benchmark and telemetry.
+- Expanded diagnostic tooling.
+
+### Known limitations
+
+- Release candidate: performance gains are not guaranteed.
+- Native GPU caching and GDeflate are experimental.
+- DLSS INT8 shutdown stability remains under investigation.
+
 # Changelog
 
 ## 0.5.2 — DLSS Frame Gen Pacing Fix, Explicit VSync, Deferred-List Crash Fix, RT Compaction, Weather Fix & Community PRs (No Full Shader Recompile)
